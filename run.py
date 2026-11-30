@@ -23,7 +23,7 @@ def parse_args():
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--eps", type=_parse_float_expr, default=8 / 255)
     parser.add_argument("--alpha", type=_parse_float_expr, default=2 / 255)
-    parser.add_argument("--steps", type=int, default=10)
+    parser.add_argument("--steps", type=int, default=2000)
     parser.add_argument("--k", type=float, default=3.0)
     parser.add_argument("--c", type=float, default=1.0)
     parser.add_argument("--kappa", type=float, default=0.0)
@@ -34,6 +34,9 @@ def parse_args():
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--no-save-adv", action="store_true")
     parser.add_argument("--save-vis", action="store_true")
+    parser.add_argument("--no-early-stop", action="store_true", help="Run all steps even after mAP@0.5:0.95 hits 0.")
+    parser.add_argument("--check-every", type=int, default=20)
+    parser.add_argument("--amp", action="store_true", help="FP16 mixed precision (faster, tiny numeric diff).")
     return parser.parse_args()
 
 
@@ -61,6 +64,9 @@ def main():
         device=args.device,
         save_adv=not args.no_save_adv,
         save_vis=args.save_vis,
+        early_stop=not args.no_early_stop,
+        check_every=args.check_every,
+        amp=args.amp,
         verbose=True,
     )
 

@@ -27,7 +27,7 @@ CONFIG = {
 
     # Chon 1 hoac nhieu thuat toan:
     # "fgsm", "pgd", "cw", "fsa_ifgsm", "fsa_pgd", "fsa_mifgsm", "fsa_difgsm", "fsa_tifgsm", "osfd"
-    "attacks": ["pgd", "fsa_ifgsm", "osfd"],
+    "attacks": ["fgsm", "pgd", "cw", "fsa_ifgsm", "osfd"],
 
     # Duong dan 1 anh hoac thu muc chua nhieu anh
     # 92 anh TT100K val (anh goc .jpg, cung ten voi bo anh trong repo adversarial-attack-yolov8)
@@ -43,7 +43,12 @@ CONFIG = {
     # Tham so nhieu doi khang (thang [0, 1])
     "eps": 8 / 255,       # ~0.03137
     "alpha": 2 / 255,     # ~0.00784
-    "steps": 10,
+    "steps": 2000,
+
+    # Tang toc (khong doi cong thuc cap nhat cua thuat toan)
+    "early_stop": False,  # False = dung thuat toan goc. True: dung khi mAP = 0 (lam doi SSIM/LPIPS va anh CW tra ve)
+    "check_every": 20,    # Kiem tra moi N vong lap (moi lan kiem tra ton them 1 forward)
+    "amp": False,         # True = tinh FP16 (nhanh hon tren GPU, sai so so hoc nho)
 
     # Tham so rieng cho OSFD & C&W
     "k": 3.0,             # OSFD feature scale k
@@ -55,7 +60,20 @@ CONFIG = {
     "conf": 0.25,
     "iou": 0.45,
     "lpips_net": "alex",  # "alex" | "vgg" | "squeeze"
-    "device": None,       # None = tu chon CUDA neu co, hoac "cuda" / "cpu"
+    "device": "cuda",     # Bat buoc GPU; None = tu chon CUDA neu co, hoac "cpu"
+
+    # Tham so GOC cua tung thuat toan (ghi de eps/alpha/steps/c/... chung o tren).
+    # Xoa 1 dong de thuat toan do dung lai tham so chung.
+    "attack_params": {
+        # torchattacks: FGSM(eps=8/255), PGD(eps=8/255, alpha=2/255, steps=10), CW(c=1, kappa=0, steps=50, lr=0.01)
+        "fgsm": {"eps": 8 / 255, "steps": 1},
+        "pgd": {"eps": 8 / 255, "alpha": 2 / 255, "steps": 10},
+        "cw": {"c": 1.0, "kappa": 0.0, "steps": 50, "lr": 0.01},
+        # FSA/main.py mac dinh: eps=1/255, steps=5, alpha=eps/steps (tac gia con thu eps=2/255, steps=10/16)
+        "fsa_ifgsm": {"eps": 1 / 255, "alpha": 1 / 255 / 5, "steps": 5},
+        # OSFD/config/attack_*.yaml: epsilon=5, alpha=1, k=3, steps=10 x max_epoch=20 (toi da 200 vong)
+        "osfd": {"eps": 5 / 255, "alpha": 1 / 255, "k": 3.0, "steps": 200},
+    },
 
     # Luu ket qua
     "output": "outputs",
@@ -77,6 +95,7 @@ def main():
 
     for model_name in models:
         for attack_name in attacks:
+            cfg = {**CONFIG, **CONFIG.get("attack_params", {}).get(attack_name, {})}
             res = evaluate_attack(
                 model_name=model_name,
                 attack_name=attack_name,
@@ -86,19 +105,22 @@ def main():
                 output_dir=CONFIG.get("output", "outputs"),
                 batch_size=CONFIG.get("batch_size", 4),
                 imgsz=CONFIG.get("imgsz", 640),
-                eps=CONFIG.get("eps", 8 / 255),
-                alpha=CONFIG.get("alpha", 2 / 255),
-                steps=CONFIG.get("steps", 10),
-                k=CONFIG.get("k", 3.0),
-                c=CONFIG.get("c", 1.0),
-                kappa=CONFIG.get("kappa", 0.0),
-                lr=CONFIG.get("lr", 0.01),
+                eps=cfg.get("eps", 8 / 255),
+                alpha=cfg.get("alpha", 2 / 255),
+                steps=cfg.get("steps", 2000),
+                k=cfg.get("k", 3.0),
+                c=cfg.get("c", 1.0),
+                kappa=cfg.get("kappa", 0.0),
+                lr=cfg.get("lr", 0.01),
                 conf=CONFIG.get("conf", 0.25),
                 iou=CONFIG.get("iou", 0.45),
                 lpips_net=CONFIG.get("lpips_net", "alex"),
                 device=CONFIG.get("device"),
                 save_adv=CONFIG.get("save_adv", True),
                 save_vis=CONFIG.get("save_vis", False),
+                early_stop=CONFIG.get("early_stop", True),
+                check_every=CONFIG.get("check_every", 20),
+                amp=CONFIG.get("amp", False),
                 verbose=True,
             )
             results.append(res)
@@ -116,19 +138,21 @@ def main():
             writer.writeheader()
             writer.writerows(results)
 
-    print("\n" + "=" * 105)
+    print("\n" + "=" * 100)
     print(
-        f"{'Model':<10} {'Attack':<12} {'LPIPS':>8} {'SSIM':>8} {'ASR(%)':>8} "
-        f"{'c_mAP50':>8} {'a_mAP50':>8} {'d_mAP50':>8} {'c_mAP95':>8} {'a_mAP95':>8} {'d_mAP95':>8}"
+        f"{'Model':<10} {'Attack':<12} {'ASR(%)':>8} {'Success':>9} {'LPIPS':>8} {'SSIM':>8} "
+        f"{'c_mAP95':>8} {'a_mAP95':>8} {'d_mAP95':>8} {'iters':>7} {'min':>6}"
     )
-    print("-" * 105)
+    print("-" * 100)
     for r in results:
+        succ = f"{r['num_success']}/{r['num_images']}"
         print(
-            f"{r['model']:<10} {r['attack']:<12} {r['lpips']:>8.4f} {r['ssim']:>8.4f} {r['asr_box_pct']:>8.2f} "
-            f"{r['clean_mAP50']:>8.4f} {r['adv_mAP50']:>8.4f} {r['delta_mAP50']:>+8.4f} "
-            f"{r['clean_mAP50_95']:>8.4f} {r['adv_mAP50_95']:>8.4f} {r['delta_mAP50_95']:>+8.4f}"
+            f"{r['model']:<10} {r['attack']:<12} {r['asr_pct']:>8.2f} {succ:>9} "
+            f"{r['lpips']:>8.4f} {r['ssim']:>8.4f} "
+            f"{r['clean_mAP50_95']:>8.4f} {r['adv_mAP50_95']:>8.4f} {r['delta_mAP50_95']:>+8.4f} "
+            f"{r['mean_iters']:>7.1f} {r['time_min']:>6.1f}"
         )
-    print("=" * 105)
+    print("=" * 100)
     print(f"[INFO] Saved report to {json_path} and {csv_path}")
 
 

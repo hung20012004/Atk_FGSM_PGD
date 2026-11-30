@@ -194,3 +194,8 @@ def compute_map_and_asr(
         "total_gt": total_gt,
         "missed_gt": missed_gt,
     }
+
+
+def image_map50_95(preds: torch.Tensor, gt: torch.Tensor) -> float:
+    """mAP@0.5:0.95 of a single image. preds: (M, 6) [x1,y1,x2,y2,conf,cls]; gt: (G, 5)."""
+    return compute_map_and_asr([preds], [gt])["mAP50_95"]

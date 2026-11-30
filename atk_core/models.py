@@ -14,11 +14,12 @@ WEIGHTS_DIR = ROOT_DIR / "weights"
 SUPPORTED_MODELS = ("yolov5", "yolocca", "yolov7", "yolov8", "yolo26")
 
 DEFAULT_WEIGHTS: Dict[str, Path] = {
-    "yolov5": WEIGHTS_DIR / "yolov5s.pt",
-    "yolocca": WEIGHTS_DIR / "yolov7.pt",
-    "yolov7": WEIGHTS_DIR / "yolov7.pt",
-    "yolov8": WEIGHTS_DIR / "yolov8n.pt",
-    "yolo26": WEIGHTS_DIR / "yolo26n.pt",
+    # Fine-tuned TT100K weights (45 classes). COCO originals remain in weights/ (yolov5s, yolov7, yolov8n, yolo26n).
+    "yolov5": WEIGHTS_DIR / "finetuned" / "yolov5_best.pt",
+    "yolocca": WEIGHTS_DIR / "finetuned" / "yoloCCA.pt",
+    "yolov7": WEIGHTS_DIR / "finetuned" / "yoloCCA.pt",
+    "yolov8": WEIGHTS_DIR / "finetuned" / "yolov8_best.pt",
+    "yolo26": WEIGHTS_DIR / "finetuned" / "yolo26.pt",
 }
 
 
@@ -120,8 +121,9 @@ def _load_ultralytics(weights: str, device: torch.device):
     from ultralytics import YOLO
 
     yolo = YOLO(weights)
-    net = yolo.model.to(device)
-    names = getattr(yolo, "names", getattr(net, "names", None))
+    names = getattr(yolo, "names", getattr(yolo.model, "names", None))
+    # Fuse Conv+BN (same math, fewer ops) -- yolov5/yolov7 attempt_load already fuses.
+    net = yolo.model.fuse(verbose=False).to(device)
     return net, names
 
 
@@ -134,6 +136,7 @@ class UnifiedYOLO(nn.Module):
         weights: Optional[str] = None,
         device: Optional[str] = None,
         top_k: int = 32,
+        amp: bool = False,
     ) -> None:
         super().__init__()
         self.model_type = model_type.lower()
@@ -181,6 +184,14 @@ class UnifiedYOLO(nn.Module):
 
         self.names = names or {}
         self.top_k = top_k
+        # Mixed precision (FP16) forward/backward: faster on tensor-core GPUs, slightly different numerics.
+        self.amp = bool(amp) and self.device_obj.type == "cuda"
+        # Optional hook object with .on_forward(model, x), used for early stopping inside attacks.
+        self.stopper = None
+
+    def _run_net(self, x: torch.Tensor):
+        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=self.amp):
+            return self.net(x)
 
     def get_detection_tensors(
         self, x: torch.Tensor
@@ -188,12 +199,13 @@ class UnifiedYOLO(nn.Module):
         """Run raw forward pass and return (boxes_xywh, cls_scores, obj_conf)."""
         if self.net.training:
             self.net.eval()
-        out = self.net(x)
+        out = self._run_net(x)
         pred = out[0] if isinstance(out, (tuple, list)) else out
         if isinstance(pred, dict):
             pred = pred.get("one2one", pred.get("one2many", next(iter(pred.values()))))
             if isinstance(pred, (tuple, list)):
                 pred = pred[0]
+        pred = pred.float()
 
         if self.has_objectness:
             # YOLOv5 / YOLOv7 / YOLO-CCA: (N, A, 5 + nc)
@@ -215,6 +227,8 @@ class UnifiedYOLO(nn.Module):
         Classification-logit adapter (N, nc + 1) for torchattacks & FSA.
         Index 0..nc-1: class logits; index nc: background logit.
         """
+        if self.stopper is not None:
+            self.stopper.on_forward(self, x)
         _, cls_scores, obj_conf = self.get_detection_tensors(x)
         num_anchors = cls_scores.shape[1]
         k = min(self.top_k, num_anchors)
@@ -265,7 +279,7 @@ class UnifiedYOLO(nn.Module):
 
         def _collect_tensors(obj):
             if isinstance(obj, torch.Tensor):
-                captured.append(obj)
+                captured.append(obj.float())
             elif isinstance(obj, (list, tuple)):
                 for item in obj:
                     _collect_tensors(item)
@@ -275,10 +289,34 @@ class UnifiedYOLO(nn.Module):
             lambda _mod, inputs: _collect_tensors(inputs)
         )
         try:
-            self.net(x)
+            self._run_net(x)
         finally:
             handle.remove()
 
         if not captured:
             raise RuntimeError("Failed to capture feature maps from Detect head.")
+        return captured
+
+    def backbone_layer_indices(self) -> List[int]:
+        """Backbone stage outputs: layers consumed by the neck/head, plus the last backbone layer."""
+        n_backbone = len(self.net.yaml["backbone"])
+        idx = {n_backbone - 1}
+        for layer in list(self.net.model)[n_backbone:]:
+            sources = layer.f if isinstance(layer.f, (list, tuple)) else [layer.f]
+            idx.update(f for f in (layer.i + f if f < 0 else f for f in sources) if f < n_backbone)
+        return sorted(idx)
+
+    def extract_backbone_features(self, x: torch.Tensor) -> List[torch.Tensor]:
+        """Multi-stage backbone feature maps (what OSFD distorts)."""
+        captured: List[torch.Tensor] = []
+
+        def _hook(_mod, _inp, out):
+            captured.append(out.float())
+
+        handles = [self.net.model[i].register_forward_hook(_hook) for i in self.backbone_layer_indices()]
+        try:
+            self._run_net(x)
+        finally:
+            for h in handles:
+                h.remove()
         return captured
