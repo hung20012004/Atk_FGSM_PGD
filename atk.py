@@ -6,7 +6,7 @@ Ho tro chay 1 hoac nhieu model x nhieu thuat toan tan cong tren nhieu anh cung l
 import csv
 import json
 from pathlib import Path
-from atk_core import evaluate_attack
+from atk_core import collect_images, evaluate_attack
 
 # ==============================================================================
 # CAU HINH THAM SO TAN CONG (CHINH SUA TAI DAY)
@@ -62,23 +62,19 @@ CONFIG = {
     "lpips_net": "alex",  # "alex" | "vgg" | "squeeze"
     "device": "cuda",     # Bat buoc GPU; None = tu chon CUDA neu co, hoac "cpu"
 
-    # Tham so GOC cua tung thuat toan (ghi de eps/alpha/steps/c/... chung o tren).
-    # Xoa 1 dong de thuat toan do dung lai tham so chung.
-    "attack_params": {
-        # torchattacks: FGSM(eps=8/255), PGD(eps=8/255, alpha=2/255, steps=10), CW(c=1, kappa=0, steps=50, lr=0.01)
-        "fgsm": {"eps": 8 / 255, "steps": 1},
-        "pgd": {"eps": 8 / 255, "alpha": 2 / 255, "steps": 10},
-        "cw": {"c": 1.0, "kappa": 0.0, "steps": 50, "lr": 0.01},
-        # FSA/main.py mac dinh: eps=1/255, steps=5, alpha=eps/steps (tac gia con thu eps=2/255, steps=10/16)
-        "fsa_ifgsm": {"eps": 1 / 255, "alpha": 1 / 255 / 5, "steps": 5},
-        # OSFD/config/attack_*.yaml: epsilon=5, alpha=1, k=3, steps=10 x max_epoch=20 (toi da 200 vong)
-        "osfd": {"eps": 5 / 255, "alpha": 1 / 255, "k": 3.0, "steps": 200},
+    # Dai tham so chung nhu trong Excel: moi gia tri la 1 cau hinh chay. CW quet theo c (khong co eps).
+    "sweep": {
+        "fgsm": ("eps", [0.18, 0.16, 0.14, 0.1, 0.08, 0.05, 0.008, 0.005]),
+        "pgd": ("eps", [0.18, 0.16, 0.14, 0.1, 0.08, 0.05, 0.008, 0.005]),
+        "cw": ("c", [0.5, 1, 5, 10, 20, 50]),
+        "fsa_ifgsm": ("eps", [0.18, 0.14, 0.1, 0.05, 0.008, 0.005]),
+        "osfd": ("eps", [0.18, 0.14, 0.1, 0.05, 0.008, 0.005]),
     },
 
     # Luu ket qua
     "output": "outputs",
-    "save_adv": True,     # Luu anh doi khang *_adv.png
-    "save_vis": True,     # Luu anh so sanh clean vs adv *_vis.png
+    "save_adv": False,    # True = luu *_adv.png (136 cau hinh x 92 anh 1280: rat nang)
+    "save_vis": False,    # True = luu *_vis.png
 }
 
 
@@ -91,63 +87,73 @@ def main():
         attacks = [attacks]
 
     weights_map = CONFIG.get("weights") or {}
-    results = []
+    out_dir = Path(CONFIG.get("output", "outputs"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    json_path = out_dir / "sweep.json"
+    csv_path = out_dir / "sweep.csv"
+    # Doc lai ket qua cu de chay tiep: bo qua cau hinh da xong (cung steps/alpha/imgsz/so anh).
+    results = json.loads(json_path.read_text(encoding="utf-8")) if json_path.exists() else []
+    n_images = len(collect_images(CONFIG["source"]))
+
+    def run_key(r):
+        return tuple(r[k] for k in ("model", "attack", "param", "value", "steps", "alpha", "imgsz", "num_images"))
+
+    done = {run_key(r) for r in results}
 
     for model_name in models:
         for attack_name in attacks:
-            cfg = {**CONFIG, **CONFIG.get("attack_params", {}).get(attack_name, {})}
-            res = evaluate_attack(
-                model_name=model_name,
-                attack_name=attack_name,
-                source=CONFIG["source"],
-                weights=weights_map.get(model_name),
-                labels_dir=CONFIG.get("labels"),
-                output_dir=CONFIG.get("output", "outputs"),
-                batch_size=CONFIG.get("batch_size", 4),
-                imgsz=CONFIG.get("imgsz", 640),
-                eps=cfg.get("eps", 8 / 255),
-                alpha=cfg.get("alpha", 2 / 255),
-                steps=cfg.get("steps", 2000),
-                k=cfg.get("k", 3.0),
-                c=cfg.get("c", 1.0),
-                kappa=cfg.get("kappa", 0.0),
-                lr=cfg.get("lr", 0.01),
-                conf=CONFIG.get("conf", 0.25),
-                iou=CONFIG.get("iou", 0.45),
-                lpips_net=CONFIG.get("lpips_net", "alex"),
-                device=CONFIG.get("device"),
-                save_adv=CONFIG.get("save_adv", True),
-                save_vis=CONFIG.get("save_vis", False),
-                early_stop=CONFIG.get("early_stop", True),
-                check_every=CONFIG.get("check_every", 20),
-                amp=CONFIG.get("amp", False),
-                verbose=True,
-            )
-            results.append(res)
-
-    out_dir = Path(CONFIG.get("output", "outputs"))
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    json_path = out_dir / "summary.json"
-    json_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    csv_path = out_dir / "summary.csv"
-    if results:
-        with csv_path.open("w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=list(results[0].keys()))
-            writer.writeheader()
-            writer.writerows(results)
+            param, values = CONFIG["sweep"][attack_name]
+            for value in values:
+                cfg = {**CONFIG, param: value}
+                tag = {"model": model_name, "attack": attack_name, "param": param, "value": value,
+                       "steps": cfg["steps"], "alpha": cfg["alpha"], "imgsz": cfg["imgsz"], "num_images": n_images}
+                if run_key(tag) in done:
+                    print(f"[SKIP] {model_name} {attack_name} {param}={value}: da co ket qua")
+                    continue
+                res = evaluate_attack(
+                    model_name=model_name,
+                    attack_name=attack_name,
+                    source=CONFIG["source"],
+                    weights=weights_map.get(model_name),
+                    labels_dir=CONFIG.get("labels"),
+                    output_dir=str(out_dir / "sweep" / f"{param}_{value}"),
+                    batch_size=CONFIG.get("batch_size", 4),
+                    imgsz=CONFIG.get("imgsz", 640),
+                    eps=cfg.get("eps", 8 / 255),
+                    alpha=cfg.get("alpha", 2 / 255),
+                    steps=cfg.get("steps", 2000),
+                    k=cfg.get("k", 3.0),
+                    c=cfg.get("c", 1.0),
+                    kappa=cfg.get("kappa", 0.0),
+                    lr=cfg.get("lr", 0.01),
+                    conf=CONFIG.get("conf", 0.25),
+                    iou=CONFIG.get("iou", 0.45),
+                    lpips_net=CONFIG.get("lpips_net", "alex"),
+                    device=CONFIG.get("device"),
+                    save_adv=CONFIG.get("save_adv", True),
+                    save_vis=CONFIG.get("save_vis", False),
+                    early_stop=CONFIG.get("early_stop", True),
+                    check_every=CONFIG.get("check_every", 20),
+                    amp=CONFIG.get("amp", False),
+                    verbose=True,
+                )
+                results.append({**tag, **res})
+                json_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+                with csv_path.open("w", newline="", encoding="utf-8") as f:
+                    writer = csv.DictWriter(f, fieldnames=list(results[0].keys()))
+                    writer.writeheader()
+                    writer.writerows(results)
 
     print("\n" + "=" * 100)
     print(
-        f"{'Model':<10} {'Attack':<12} {'ASR(%)':>8} {'Success':>9} {'LPIPS':>8} {'SSIM':>8} "
+        f"{'Model':<10} {'Attack':<12} {'Param':>10} {'ASR(%)':>8} {'Success':>9} {'LPIPS':>8} {'SSIM':>8} "
         f"{'c_mAP95':>8} {'a_mAP95':>8} {'d_mAP95':>8} {'iters':>7} {'min':>6}"
     )
     print("-" * 100)
     for r in results:
         succ = f"{r['num_success']}/{r['num_images']}"
         print(
-            f"{r['model']:<10} {r['attack']:<12} {r['asr_pct']:>8.2f} {succ:>9} "
+            f"{r['model']:<10} {r['attack']:<12} {r['param'] + '=' + str(r['value']):>10} {r['asr_pct']:>8.2f} {succ:>9} "
             f"{r['lpips']:>8.4f} {r['ssim']:>8.4f} "
             f"{r['clean_mAP50_95']:>8.4f} {r['adv_mAP50_95']:>8.4f} {r['delta_mAP50_95']:>+8.4f} "
             f"{r['mean_iters']:>7.1f} {r['time_min']:>6.1f}"
